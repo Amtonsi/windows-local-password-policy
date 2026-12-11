@@ -56,7 +56,7 @@ rem Исходный загрузчик завершается без откры
 if "%PPW_RC%"=="23" exit /b 0
 rem Существующий HTML может быть промежуточным; завершение формирования отчёта подтверждается только маркером engine.completed.
 if exist "%PPW_WORK%\engine.completed" goto PPW_REPORT
-rem Повторный запуск считывает исходный снимок и действующую политику. Запись настроек и откат не возобновляются.
+if not exist "%PPW_WORK%\recovery-before.txt" if not exist "%PPW_WORK%\recovery-apply.txt" if not exist "%PPW_WORK%\report.html" goto PPW_REPORT
 echo The main script did not finish. Reading the current policy for an interruption report.
 "%PPW_SYS%\cscript.exe" //nologo //E:JScript //U //T:0 "%PPW_WORK%\engine.js" "%~f0" "%PPW_WORK%" "%PPW_ADMIN_RETRY%" "--ppw-recover" "%PPW_RC%" 1>"%PPW_WORK%\recovery_stdout.txt" 2>"%PPW_WORK%\recovery_stderr.txt"
 > "%PPW_WORK%\recovery_exit.txt" echo %ERRORLEVEL%
@@ -70,7 +70,7 @@ rem Резервная страница использует ASCII для фор
 :PPW_REPORT
 if exist "%PPW_WORK%\report.html" goto PPW_OPEN
 if "%PPW_RC%"=="0" set "PPW_RC=1"
-> "%PPW_WORK%\report.html" echo ^<!DOCTYPE html^>^<html^>^<head^>^<meta http-equiv="Content-Type" content="text/html; charset=utf-8"^>^<title^>Password policy - startup error^</title^>^</head^>^<body^>^<h1^>Script startup failed^</h1^>^<p^>Windows Script Host/JScript could not complete the task. Check cscript.exe, WSH policy and administrator permissions.^</p^>^<p^>No policy changes were confirmed. Before: not read. After: not read.^</p^>^<p^>Exit code: %PPW_RC%^</p^>^</body^>^</html^>
+> "%PPW_WORK%\report.html" echo ^<!DOCTYPE html^>^<html^>^<head^>^<meta http-equiv="Content-Type" content="text/html; charset=utf-8"^>^<title^>Password policy - startup error^</title^>^</head^>^<body^>^<h1^>Script startup failed^</h1^>^<p^>Windows Script Host/JScript could not complete the task. Check cscript.exe, WSH policy and administrator permissions.^</p^>^<p^>No policy changes were confirmed. Before: not read. After: not read.^</p^>^<p^>Review engine_stderr.txt for the host error.^</p^>^<p^>Exit code: %PPW_RC%^</p^>^</body^>^</html^>
 rem ШАГ H. Отчёт открывается в приложении для HTML; консоль остаётся открытой до нажатия клавиши.
 rem Пустой аргумент заголовка позволяет START обработать путь отчёта, заключённый в кавычки и содержащий пробелы.
 :PPW_OPEN

@@ -2,7 +2,7 @@
 
 [К описанию утилиты](../README.md)
 
-Показываю весь код версии `2026.12.09-WIN7PLUS1` с комментариями на русском языке. Листинг включает BAT-загрузчик, JScript с обоими массивами Base64, исходники на C и сценарии сборки нативных модулей. Для запуска используется [оригинальный BAT](../PasswordPolicy_Universal.bat). В справочном JScript ниже русские строки раскрыты для чтения.
+Показываю весь код версии `2026.12.11-EXPIRY1` с комментариями на русском языке. Листинг включает BAT-загрузчик, JScript с обоими массивами Base64, исходники на C и сценарии сборки нативных модулей. Для запуска используется [оригинальный BAT](../PasswordPolicy_Universal.bat). В справочном JScript ниже русские строки раскрыты для чтения.
 
 | Встроенный модуль | Размер, байт | SHA-256 |
 | --- | ---: | --- |
@@ -65,7 +65,7 @@ rem Исходный загрузчик завершается без откры
 if "%PPW_RC%"=="23" exit /b 0
 rem Существующий HTML может быть промежуточным; завершение формирования отчёта подтверждается только маркером engine.completed.
 if exist "%PPW_WORK%\engine.completed" goto PPW_REPORT
-rem Повторный запуск считывает исходный снимок и действующую политику. Запись настроек и откат не возобновляются.
+if not exist "%PPW_WORK%\recovery-before.txt" if not exist "%PPW_WORK%\recovery-apply.txt" if not exist "%PPW_WORK%\report.html" goto PPW_REPORT
 echo The main script did not finish. Reading the current policy for an interruption report.
 "%PPW_SYS%\cscript.exe" //nologo //E:JScript //U //T:0 "%PPW_WORK%\engine.js" "%~f0" "%PPW_WORK%" "%PPW_ADMIN_RETRY%" "--ppw-recover" "%PPW_RC%" 1>"%PPW_WORK%\recovery_stdout.txt" 2>"%PPW_WORK%\recovery_stderr.txt"
 > "%PPW_WORK%\recovery_exit.txt" echo %ERRORLEVEL%
@@ -79,7 +79,7 @@ rem Резервная страница использует ASCII для фор
 :PPW_REPORT
 if exist "%PPW_WORK%\report.html" goto PPW_OPEN
 if "%PPW_RC%"=="0" set "PPW_RC=1"
-> "%PPW_WORK%\report.html" echo ^<!DOCTYPE html^>^<html^>^<head^>^<meta http-equiv="Content-Type" content="text/html; charset=utf-8"^>^<title^>Password policy - startup error^</title^>^</head^>^<body^>^<h1^>Script startup failed^</h1^>^<p^>Windows Script Host/JScript could not complete the task. Check cscript.exe, WSH policy and administrator permissions.^</p^>^<p^>No policy changes were confirmed. Before: not read. After: not read.^</p^>^<p^>Exit code: %PPW_RC%^</p^>^</body^>^</html^>
+> "%PPW_WORK%\report.html" echo ^<!DOCTYPE html^>^<html^>^<head^>^<meta http-equiv="Content-Type" content="text/html; charset=utf-8"^>^<title^>Password policy - startup error^</title^>^</head^>^<body^>^<h1^>Script startup failed^</h1^>^<p^>Windows Script Host/JScript could not complete the task. Check cscript.exe, WSH policy and administrator permissions.^</p^>^<p^>No policy changes were confirmed. Before: not read. After: not read.^</p^>^<p^>Review engine_stderr.txt for the host error.^</p^>^<p^>Exit code: %PPW_RC%^</p^>^</body^>^</html^>
 rem ШАГ H. Отчёт открывается в приложении для HTML; консоль остаётся открытой до нажатия клавиши.
 rem Пустой аргумент заголовка позволяет START обработать путь отчёта, заключённый в кавычки и содержащий пробелы.
 :PPW_OPEN
@@ -114,7 +114,8 @@ var status = "Проверка не завершена", failure = "", notes = [
 var attempted = false, policyAttempted = false, warningAttempted = false, relaxAttempted = false, allowLong = false;
 var systemKeys = [], rollbackKeys = [], nativeRestoreMask = 0, changed = [], needRelax = false, userName = "", computer = "", domain = "";
 // Метка повторного запуска предотвращает цикл и не отменяет проверку прав. Для вывода системных команд используются уникальные имена файлов.
-var scriptVersion="2026.12.09-WIN7PLUS1",nativeSerial=0,nativeDiagnostics=[],adminRetry=false;
+var accountExpiryCounts={selfChange:0,adminChange:0,neverExpires:0,unknown:0};
+var scriptVersion="2026.12.11-EXPIRY1",nativeSerial=0,nativeDiagnostics=[],adminRetry=false;
 // Успешное применение подтверждается только после повторного чтения и сравнения всех выбранных значений.
 var verifiedSuccess=false,reportFinal=false,commandUncertain=false,resultUncertain=false,recoveryMode=false,recoveryHostCode="unknown";
 var planConfirmed=false;
@@ -935,9 +936,41 @@ function confirmationTable() {
     if(needRelax){h.push('<tr><td>Разрешение минимальной длины больше 14 символов</td><td>'+html(before.relax.present?String(before.relax.value):'Не задано явно')+'</td><td>Включить (1)</td></tr>');}
     h.push('</tbody></table>');return h.join('');
 }
+// Основной сценарий и окно HTA используют одинаковую проверку числового ввода.
+function parseIntegerInput(value,min,max) {
+    if(!/^[0-9]{1,6}$/.test(value)){return NaN;}
+    var n=Number(value);
+    return n>=min && n<=max?n:NaN;
+}
+function passwordExpiryMode(value,current,min,max) {
+    value=trim(value);
+    var days=value===""?current:parseIntegerInput(value,min,max);
+    if(days===0){return "unlimited";}
+    return days>0?"finite":"invalid";
+}
+function passwordExpiryPreview(ctx,canKeep) {
+    var mode=passwordExpiryMode("",canKeep?ctx.current:null,ctx.min,ctx.max),counts=accountExpiryCounts;
+    var h=['<div aria-live="polite"><p><strong>Смена пароля по сроку после применения</strong></p>'];
+    h.push('<p id="expiry-unlimited"'+(mode==="unlimited"?'':' style="display:none"')+'>Нет. При сроке 0 пароли не истекают по общей политике.</p>');
+    h.push('<p id="expiry-invalid"'+(mode==="invalid"?'':' style="display:none"')+'>Введите целое число от '+ctx.min+' до '+ctx.max+', чтобы увидеть результат.</p>');
+    h.push('<div id="expiry-finite"'+(mode==="finite"?'':' style="display:none"')+'>');
+    if(counts.selfChange || counts.adminChange || counts.neverExpires || counts.unknown) {
+        h.push('<ul>');
+        if(counts.selfChange){h.push('<li>Windows потребует смену при входе после истечения пароля ('+counts.selfChange+').</li>');}
+        if(counts.adminChange){h.push('<li>Пароль истечёт, для смены потребуется администратор ('+counts.adminChange+').</li>');}
+        if(counts.neverExpires){h.push('<li>Пароль бессрочный по настройке учётной записи ('+counts.neverExpires+').</li>');}
+        if(counts.unknown){h.push('<li>Требование смены не удалось определить ('+counts.unknown+').</li>');}
+        h.push('</ul>');
+    } else if(exceptionsChecked) {
+        h.push('<p>Включённых локальных учётных записей нет.</p>');
+    }
+    if(!exceptionsChecked){h.push('<p>Сведения об учётных записях неполные. Результат для всех пользователей неизвестен.</p>');}
+    h.push('</div></div>');
+    return h.join('');
+}
 // Карточка ввода получает актуальные рекомендацию и диапазон из numberInput; эти значения могут зависеть от предыдущих ответов.
 function parameterCard(text,ctx) {
-    var h=['<div id="parameter-card">'],k,help,isFlag,canKeep,range;
+    var h=['<div id="parameter-card">'],k,help,isFlag,canKeep,range,expiryStep,valueRows=[],zeroHelp;
     if(ctx.kind==="confirm") {
         h.push('<div class="step">Последний шаг</div><div id="question" class="question-title">'+html(text)+'</div>');
         h.push('<p id="parameter-help"><strong>Настройки пока не применены.</strong> Проверьте план ниже, затем нажмите «Применить выбранные настройки».</p>');
@@ -945,17 +978,24 @@ function parameterCard(text,ctx) {
     } else {
         k=fields[ctx.index][0];help=fieldHelp[ctx.index];isFlag=k==="PasswordComplexity" || k==="ClearTextPassword";
         canKeep=canRetainValue(ctx.index,ctx.current,ctx.min,ctx.max,ctx.allowNull);
+        expiryStep=k==="MaximumPasswordAge";
         range=isFlag?'Включить или выключить':ctx.max<ctx.min?'Сохранить текущий точный интервал; целое новое значение не помещается в выбранные ограничения':'от '+ctx.min+' до '+ctx.max+' '+help[0];
         h.push('<div class="step">Параметр '+(ctx.index+1)+' из '+fields.length+'</div><div id="question" class="question-title">'+html(text)+'</div>');
         h.push('<p id="parameter-help">'+html(help[1])+'</p>');
-        h.push('<table class="value-table"><tbody><tr><th>Сейчас</th><td><span id="current-value">'+html(display(k,ctx.current,before?before.values:null))+'</span></td></tr>');
-        h.push('<tr class="recommendation"><th>Рекомендуется</th><td><span id="recommended-value">'+html(ctx.rec===null?'Нет целого значения в выбранных ограничениях':display(k,ctx.rec,null))+'</span></td></tr>');
-        h.push('<tr><th>Можно ввести</th><td><span id="allowed-range">'+html(range)+'</span></td></tr></tbody></table>');
-        h.push('<p id="zero-help" class="hint">'+html(help[2])+'</p>');
+        valueRows.push('<table class="value-table"><tbody><tr><th>Сейчас</th><td><span id="current-value">'+html(display(k,ctx.current,before?before.values:null))+'</span></td></tr>');
+        valueRows.push('<tr class="recommendation"><th>Рекомендуется</th><td><span id="recommended-value">'+html(ctx.rec===null?'Нет целого значения в выбранных ограничениях':display(k,ctx.rec,null))+'</span></td></tr>');
+        valueRows.push('<tr><th>Можно ввести</th><td><span id="allowed-range">'+html(range)+'</span></td></tr></tbody></table>');
+        if(!expiryStep){h.push(valueRows.join(''));}
+        zeroHelp='<p id="zero-help" class="hint">'+html(help[2])+'</p>';
+        if(!expiryStep){h.push(zeroHelp);}
         if(before && before.values._intervals && before.values._intervals[k] && !before.values._intervals[k].wholeUnit){h.push('<p class="hint">Текущий интервал содержит дробную часть. Пустое поле сохраняет его точно. Введённое число задаёт новое целое количество '+(timer(k)?'минут':'дней')+'.</p>');}
         h.push('<label for="answer">'+(isFlag?'Выберите действие':'Новое значение'+(help[0]?', '+help[0]:''))+'</label>');
         if(isFlag){h.push('<select id="answer"><option value="" selected="selected">Оставить как есть</option><option value="1">Включить</option><option value="0">Выключить</option></select>');}
-        else {h.push('<input id="answer" type="text" maxlength="6" autocomplete="off">');}
+        else {
+            var expiryInput=expiryStep?' oninput="updatePasswordExpiry(this)" onkeyup="updatePasswordExpiry(this)" onchange="updatePasswordExpiry(this)"':'';
+            h.push('<input id="answer" type="text" maxlength="6" autocomplete="off"'+expiryInput+'>');
+            if(expiryStep){h.push(passwordExpiryPreview(ctx,canKeep),valueRows.join(''),zeroHelp);}
+        }
         if(canKeep){h.push('<p class="hint">'+(isFlag?'«Оставить как есть» сохраняет текущее значение.':'Чтобы сохранить текущее значение, оставьте поле пустым.')+' Затем нажмите «Далее» или Enter.</p>');}
         else {h.push('<p class="validation">Текущее значение нельзя оставить в выбранном диапазоне. Введите новое допустимое значение.</p>');}
         h.push('<p class="hint">Рекомендация — подсказка; она не подставляется и не применяется автоматически.</p>');
@@ -972,7 +1012,7 @@ function jsString(s) {
 }
 // Мастер и HTML-отчёт используют согласованные цвета, шрифты, карточки и стили таблиц.
 function pageStyles() {
-    return 'body{font-family:Tahoma,Arial,sans-serif;font-size:13px;line-height:1.45;background:#edf2f7;color:#1b3044;margin:16px}.page{max-width:1080px;margin:0 auto}.header,.section{background:#fff;border:1px solid #c9d5e1;padding:14px}.header{margin-bottom:14px}h1{font-size:23px;line-height:1.25;margin:0 0 6px}h2{font-size:16px;line-height:1.3;margin:0 0 10px}p{margin:8px 0 12px}.hint{font-size:12px;line-height:1.45;color:#52667a}.header .hint{margin:4px 0 12px}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #d1dce7;padding:7px 9px;text-align:left;vertical-align:top;word-wrap:break-word}th{background:#eaf0f6;color:#294661;font-weight:bold}.system-table{font-size:12px}.system-table th{width:15%}.system-table td{width:35%}.overview{float:left;width:56%}.entry{float:right;width:41%}.clear{clear:both;height:0;overflow:hidden}.workspace{margin-bottom:14px}.policy-table{table-layout:fixed}.active-row td{background:#e5f1fc;border-top-color:#6fa6d5;border-bottom-color:#6fa6d5;color:#103e69;font-weight:bold}.inactive-row td{color:#677888;background:#f5f7f9}.step{font-size:12px;color:#346a9c;font-weight:bold;margin:0 0 6px}.question-title{font-size:21px;line-height:1.25;font-weight:bold;margin-bottom:12px}.value-table{margin:12px 0}.value-table th{width:39%}.recommendation th,.recommendation td{background:#eaf5ee}.value-table td{font-weight:bold}#parameter-help{font-size:13px}#zero-help{margin:8px 0 14px}label{display:block;font-size:14px;font-weight:bold;margin:12px 0 6px}#answer{font-family:Tahoma,Arial,sans-serif;font-size:18px;width:94%;padding:6px;border:1px solid #6e8eaa;background:white;color:#132c43}select#answer{font-size:15px;width:100%;padding:5px}.actions{margin:14px 0 4px}button{font-family:Tahoma,Arial,sans-serif;font-size:14px;padding:8px 16px;margin:0 8px 4px 0;border:1px solid #8ba1b5;background:#f4f7fa;color:#1d354b;cursor:pointer}button.primary{background:#245e91;color:white;border-color:#1e507a}.validation{font-size:13px;color:#a22424;font-weight:bold;line-height:1.5}.notices{border:1px solid #decda4;background:#fff8e8;padding:12px 14px;margin-top:14px}.notices ul{margin:0;padding-left:20px}.notices li{margin:5px 0}.accounts{margin-top:14px}.compact .overview,.compact .entry,.confirm .overview,.confirm .entry{float:none;width:auto}.compact .entry,.confirm .entry{margin-top:14px}.confirm .question-title{font-size:20px}.confirm #answer{width:280px}.footnote{margin:12px 0 0;font-size:12px;color:#53677b}';
+    return 'body{font-family:Tahoma,Arial,sans-serif;font-size:13px;line-height:1.45;background:#edf2f7;color:#1b3044;margin:16px}.page{max-width:1080px;margin:0 auto}.header,.section{background:#fff;border:1px solid #c9d5e1;padding:14px}.header{margin-bottom:14px}h1{font-size:23px;line-height:1.25;margin:0 0 6px}h2{font-size:16px;line-height:1.3;margin:0 0 10px}p{margin:8px 0 12px}.hint{font-size:12px;line-height:1.45;color:#52667a}.header .hint{margin:4px 0 12px}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #d1dce7;padding:7px 9px;text-align:left;vertical-align:top;word-wrap:break-word}th{background:#eaf0f6;color:#294661;font-weight:bold}.system-table{font-size:12px}.system-table th{width:15%}.system-table td{width:35%}.overview{float:left;width:56%}.entry{float:right;width:41%}.clear{clear:both;height:0;overflow:hidden}.workspace{margin-bottom:14px}.policy-table{table-layout:fixed}.active-row td{background:#e5f1fc;border-top-color:#6fa6d5;border-bottom-color:#6fa6d5;color:#103e69;font-weight:bold}.inactive-row td{color:#677888;background:#f5f7f9}.step{font-size:12px;color:#346a9c;font-weight:bold;margin:0 0 6px}.question-title{font-size:21px;line-height:1.25;font-weight:bold;margin-bottom:12px}.value-table{margin:12px 0}.value-table th{width:39%}.recommendation th,.recommendation td{background:#eaf5ee}.value-table td{font-weight:bold}#parameter-help{font-size:13px}#zero-help{margin:8px 0 14px}label{display:block;font-size:14px;font-weight:bold;margin:12px 0 6px}#answer{font-family:Tahoma,Arial,sans-serif;font-size:18px;width:94%;padding:6px;border:1px solid #6e8eaa;background:white;color:#132c43}select#answer{font-size:15px;width:100%;padding:5px}.actions{margin:14px 0 4px}button{font-family:Tahoma,Arial,sans-serif;font-size:14px;padding:8px 16px;margin:0 8px 4px 0;border:1px solid #8ba1b5;background:#f4f7fa;color:#1d354b;cursor:pointer}button.primary{background:#245e91;color:white;border-color:#1e507a}.validation{font-size:13px;color:#a22424;font-weight:bold;line-height:1.5}.notices{border:1px solid #decda4;background:#fff8e8;padding:12px 14px;margin-top:14px}.notices ul{margin:0;padding-left:20px}.notices li{margin:5px 0}.accounts{margin-top:14px}.compact .overview,.compact .entry,.confirm .overview,.confirm .entry{float:none;width:auto}.compact .entry,.confirm .entry{margin-top:14px}.compact .expiry-entry{margin:0 0 14px}.confirm .question-title{font-size:20px}.confirm #answer{width:280px}.footnote{margin:12px 0 0;font-size:12px;color:#53677b}';
 }
 function ask(text,ctx) {
     // Создаётся локальный файл HTA. Текст вопроса не передаётся в командной строке mshta или через консоль.
@@ -982,6 +1022,7 @@ function ask(text,ctx) {
     if(!fs.FileExists(mshta)){throw new Error("Недоступен mshta.exe для Unicode-окна ввода. Изменение настроек остановлено.");}
     if(fs.FileExists(hta)||fs.FileExists(ready)||fs.FileExists(response)||fs.FileExists(response+".tmp")){throw new Error("Файлы окна ввода уже существуют. Повторите запуск BAT.");}
     var h=[],code=[],confirm=ctx.kind==="confirm";
+    var expiryStep=!confirm && fields[ctx.index][0]==="MaximumPasswordAge";
     h.push('<!DOCTYPE html><html lang="ru"><head><meta http-equiv="Content-Type" content="text/html; charset=utf-16"><title>Настройка парольной политики</title>');
     h.push('<hta:application id="PolicyPrompt" applicationname="PasswordPolicyUnicode" border="dialog" caption="yes" maximizebutton="no" minimizebutton="yes" scroll="yes" showintaskbar="yes" singleinstance="no" sysmenu="yes">');
     // Таблицы, обтекание и стандартные элементы формы обеспечивают совместимость с хостом HTA предыдущих версий.
@@ -991,6 +1032,24 @@ function ask(text,ctx) {
     code.push('var readyPath='+jsString(ready)+';');
     code.push('var responsePath='+jsString(response)+';');
     code.push('var layoutSuffix='+jsString(confirm?' confirm':'')+';');
+    if(expiryStep) {
+        var retainedAge=canRetainValue(ctx.index,ctx.current,ctx.min,ctx.max,ctx.allowNull)?ctx.current:null;
+        code.push(trim.toString(),parseIntegerInput.toString(),passwordExpiryMode.toString());
+        code.push('function updatePasswordExpiry(input){',
+            '    var mode=passwordExpiryMode(input.value,'+retainedAge+','+ctx.min+','+ctx.max+');',
+            '    var modes=["unlimited","invalid","finite"];',
+            '    for(var i=0;i<modes.length;i++){',
+            '        var item=document.getElementById("expiry-"+modes[i]);',
+            '        if(item){item.style.display=modes[i]===mode?"":"none";}',
+            '    }',
+            '}',
+            'function initPasswordExpiry(){',
+            '    var input=document.getElementById("answer");',
+            '    if(input.attachEvent){input.attachEvent("onpropertychange",function(){',
+            '        if(window.event.propertyName==="value"){updatePasswordExpiry(input);}',
+            '    });}',
+            '}');
+    }
     code.push('function uiError(e){document.getElementById("error").innerText="Не удалось сохранить ответ: "+(e.description||e.message||String(e));}');
     // Метка READY фиксирует инициализацию окна и позволяет различать отказ запуска и отмену пользователем.
     // На узких экранах разделы располагаются последовательно по вертикали; таблица текущей политики отображается с начала.
@@ -1002,16 +1061,20 @@ function ask(text,ctx) {
     code.push('function submitResponse(cancel){if(cancel){return saveResponse("CANCEL\\r\\n");}if(confirmMode){return false;}return saveResponse("OK\\r\\n"+String(document.getElementById("answer").value));}');
     code.push('function submitConfirmation(){if(!confirmMode){return false;}return saveResponse("OK\\r\\nAPPLY");}');
     code.push('document.onkeydown=function(){var e=window.event,target;if(!e){return;}if(e.keyCode===13){e.returnValue=false;if(confirmMode){target=e.srcElement||document.activeElement;if(target && target.id==="confirm-apply"){return submitConfirmation();}if(target && target.id==="confirm-cancel"){return submitResponse(true);}document.getElementById("validation-message").style.display="block";document.getElementById("validation-message").innerText="Для применения выберите кнопку «Применить выбранные настройки».";return false;}return submitResponse(false);}if(e.keyCode===27){e.returnValue=false;return submitResponse(true);}};');
-    h.push('<script language="JScript" type="text/javascript">\r\n'+code.join('\r\n')+'\r\n</script></head><body onload="initPrompt()"><div class="page">');
-    h.push('<div class="header"><h1>Настройка парольной политики</h1><p class="hint">Настройки локальных учётных записей. Изменения применяются только после проверки плана и вашего подтверждения.</p>'+systemTable()+'</div>');
+    h.push('<script language="JScript" type="text/javascript">\r\n'+code.join('\r\n')+'\r\n</script></head><body onload="initPrompt()'+(expiryStep?';initPasswordExpiry()':'')+'"><div class="page">');
+    h.push('<div class="header"><h1>Настройка парольной политики</h1><p class="hint">Настройки локальных учётных записей. Изменения применяются только после проверки плана и вашего подтверждения.</p>'+(expiryStep?'':systemTable())+'</div>');
     // Кнопки окончательного подтверждения расположены перед таблицей плана для доступности на экранах XP ограниченного размера.
     if(confirm){h.push('<div id="confirmation-actions" class="section" style="margin-bottom:14px">'+parameterCard(text,ctx)+'</div>');}
-    h.push('<div id="workspace" class="workspace'+(confirm?' confirm':'')+'"><div class="overview"><div class="section">');
+    h.push('<div id="workspace" class="workspace'+(confirm?' confirm':'')+'">');
+// На небольшом экране поле срока и предпросмотр расположены перед таблицей политики.
+    if(expiryStep){h.push('<div class="entry expiry-entry"><div class="section">'+parameterCard(text,ctx)+'</div></div>');}
+    h.push('<div class="overview"><div class="section">');
+    if(expiryStep){h.push(systemTable());}
     h.push('<h2>'+(confirm?'План изменений':'Текущая политика')+'</h2><p class="hint">'+(confirm?'Пока ничего не применено. Здесь показаны только выбранные изменения.':'Значения, прочитанные при запуске. Выделена строка параметра, который вы сейчас настраиваете.')+'</p>');
     h.push('<div id="context">'+(confirm?confirmationTable():currentPolicyTable(ctx.index))+'</div>');
     h.push('<p class="footnote">'+(confirm?'Остальные параметры сохраняются.':'Снимок: '+html(before?before.time:'Не получено')+'. Выбранные изменения будут показаны отдельно перед применением.')+'</p></div></div>');
     if(confirm){h.push(promptNotes());}
-    if(!confirm){h.push('<div class="entry"><div class="section">'+parameterCard(text,ctx)+'</div></div>');}
+    if(!confirm && !expiryStep){h.push('<div class="entry"><div class="section">'+parameterCard(text,ctx)+'</div></div>');}
     h.push('<div class="clear"></div></div>');
     if(!confirm){h.push(promptNotes());}
     h.push('<div class="section accounts">'+accountsTable()+'</div></div></body></html>');
@@ -1033,9 +1096,9 @@ function numberInput(index,current,rec,min,max,allowNull) {
     while(true) {
         s=ask(fields[index][1],{kind:"parameter",index:index,current:current,rec:rec,min:min,max:max,allowNull:allowNull,validation:validation});
         if(/^(q|й)$/i.test(s)){throw {cancel:true,message:"Отмена пользователем."};}
-        if(s===""){if(canRetainValue(index,current,min,max,allowNull)){return recordIntervalChoice(index,current,true);}n=NaN;}
-        else {n=/^[0-9]{1,6}$/.test(s)?Number(s):NaN;}
-        if(n!==null && isFinite(n) && n>=min && n<=max && Math.floor(n)===n){return recordIntervalChoice(index,n,false);}
+        if(s==="" && canRetainValue(index,current,min,max,allowNull)){return recordIntervalChoice(index,current,true);}
+        n=parseIntegerInput(s,min,max);
+        if(!isNaN(n)){return recordIntervalChoice(index,n,false);}
         validation="Введите целое число от "+min+" до "+max+". Текущее значение можно оставить только тогда, когда оно допустимо.";
         out("Введите целое число "+min+".."+max+". Неизвестное или несовместимое значение оставить нельзя.");
     }
@@ -1077,12 +1140,18 @@ function detectOS() {
 // Указанные сведения используются в отчёте; сценарий не изменяет флаги учётных записей и пароли.
 function readExceptions() {
     try {
-        var e=new Enumerator(wmi.ExecQuery("SELECT Name,PasswordExpires,PasswordChangeable FROM Win32_UserAccount WHERE LocalAccount=True AND Disabled=False")),x;
+        var e=new Enumerator(wmi.ExecQuery("SELECT Name,PasswordExpires,PasswordChangeable FROM Win32_UserAccount WHERE LocalAccount=True AND Disabled=False")),x,expires,changeable;
         for(;!e.atEnd();e.moveNext()) {
             x=e.item();
-            if(x.PasswordExpires===false || x.PasswordChangeable===false) {
-                exceptions.push({name:String(x.Name),expires:String(x.PasswordExpires),changeable:String(x.PasswordChangeable)});
-                out("УЗ "+x.Name+": PasswordExpires="+x.PasswordExpires+", PasswordChangeable="+x.PasswordChangeable);
+            expires=String(x.PasswordExpires);
+            changeable=String(x.PasswordChangeable);
+            if(expires==="false"){accountExpiryCounts.neverExpires++;}
+            else if(expires==="true" && changeable==="false"){accountExpiryCounts.adminChange++;}
+            else if(expires==="true" && changeable==="true"){accountExpiryCounts.selfChange++;}
+            else {accountExpiryCounts.unknown++;}
+            if(expires==="false" || changeable==="false") {
+                exceptions.push({name:String(x.Name),expires:expires,changeable:changeable});
+                out("УЗ "+x.Name+": PasswordExpires="+expires+", PasswordChangeable="+changeable);
             }
         }
         exceptionsChecked=true;

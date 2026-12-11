@@ -51,7 +51,7 @@ rem Close the original launcher without a second report window; the new process 
 if "%PPW_RC%"=="23" exit /b 0
 rem An existing HTML file can be a checkpoint. Only engine.completed confirms final report creation.
 if exist "%PPW_WORK%\engine.completed" goto PPW_REPORT
-rem A second engine invocation reads the saved baseline and actual policy. It NEVER resumes writes or rollback.
+if not exist "%PPW_WORK%\recovery-before.txt" if not exist "%PPW_WORK%\recovery-apply.txt" if not exist "%PPW_WORK%\report.html" goto PPW_REPORT
 echo The main script did not finish. Reading the current policy for an interruption report.
 "%PPW_SYS%\cscript.exe" //nologo //E:JScript //U //T:0 "%PPW_WORK%\engine.js" "%~f0" "%PPW_WORK%" "%PPW_ADMIN_RETRY%" "--ppw-recover" "%PPW_RC%" 1>"%PPW_WORK%\recovery_stdout.txt" 2>"%PPW_WORK%\recovery_stderr.txt"
 > "%PPW_WORK%\recovery_exit.txt" echo %ERRORLEVEL%
@@ -65,7 +65,7 @@ rem The fallback page stays ASCII so it can be created without the Unicode engin
 :PPW_REPORT
 if exist "%PPW_WORK%\report.html" goto PPW_OPEN
 if "%PPW_RC%"=="0" set "PPW_RC=1"
-> "%PPW_WORK%\report.html" echo ^<!DOCTYPE html^>^<html^>^<head^>^<meta http-equiv="Content-Type" content="text/html; charset=utf-8"^>^<title^>Password policy - startup error^</title^>^</head^>^<body^>^<h1^>Script startup failed^</h1^>^<p^>Windows Script Host/JScript could not complete the task. Check cscript.exe, WSH policy and administrator permissions.^</p^>^<p^>No policy changes were confirmed. Before: not read. After: not read.^</p^>^<p^>Exit code: %PPW_RC%^</p^>^</body^>^</html^>
+> "%PPW_WORK%\report.html" echo ^<!DOCTYPE html^>^<html^>^<head^>^<meta http-equiv="Content-Type" content="text/html; charset=utf-8"^>^<title^>Password policy - startup error^</title^>^</head^>^<body^>^<h1^>Script startup failed^</h1^>^<p^>Windows Script Host/JScript could not complete the task. Check cscript.exe, WSH policy and administrator permissions.^</p^>^<p^>No policy changes were confirmed. Before: not read. After: not read.^</p^>^<p^>Review engine_stderr.txt for the host error.^</p^>^<p^>Exit code: %PPW_RC%^</p^>^</body^>^</html^>
 rem STEP H. Open the report with the registered HTML application and keep the console visible until a key is pressed.
 rem An empty title argument lets START handle a quoted report path containing spaces.
 :PPW_OPEN
@@ -95,7 +95,8 @@ var status = "\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u043d\u0435 \u04
 var attempted = false, policyAttempted = false, warningAttempted = false, relaxAttempted = false, allowLong = false;
 var systemKeys = [], rollbackKeys = [], nativeRestoreMask = 0, changed = [], needRelax = false, userName = "", computer = "", domain = "";
 // The retry marker prevents loops; it never bypasses the access check. Native output gets unique file names.
-var scriptVersion="2026.12.09-WIN7PLUS1",nativeSerial=0,nativeDiagnostics=[],adminRetry=false;
+var accountExpiryCounts={selfChange:0,adminChange:0,neverExpires:0,unknown:0};
+var scriptVersion="2026.12.11-EXPIRY1",nativeSerial=0,nativeDiagnostics=[],adminRetry=false;
 // Success is recorded only after all requested values have been read back and compared.
 var verifiedSuccess=false,reportFinal=false,commandUncertain=false,resultUncertain=false,recoveryMode=false,recoveryHostCode="unknown";
 var planConfirmed=false;
@@ -916,9 +917,41 @@ function confirmationTable() {
     if(needRelax){h.push('<tr><td>\u0420\u0430\u0437\u0440\u0435\u0448\u0435\u043d\u0438\u0435 \u043c\u0438\u043d\u0438\u043c\u0430\u043b\u044c\u043d\u043e\u0439 \u0434\u043b\u0438\u043d\u044b \u0431\u043e\u043b\u044c\u0448\u0435 14 \u0441\u0438\u043c\u0432\u043e\u043b\u043e\u0432</td><td>'+html(before.relax.present?String(before.relax.value):'\u041d\u0435 \u0437\u0430\u0434\u0430\u043d\u043e \u044f\u0432\u043d\u043e')+'</td><td>\u0412\u043a\u043b\u044e\u0447\u0438\u0442\u044c (1)</td></tr>');}
     h.push('</tbody></table>');return h.join('');
 }
+// Use the same numeric validation in the engine and the HTA preview.
+function parseIntegerInput(value,min,max) {
+    if(!/^[0-9]{1,6}$/.test(value)){return NaN;}
+    var n=Number(value);
+    return n>=min && n<=max?n:NaN;
+}
+function passwordExpiryMode(value,current,min,max) {
+    value=trim(value);
+    var days=value===""?current:parseIntegerInput(value,min,max);
+    if(days===0){return "unlimited";}
+    return days>0?"finite":"invalid";
+}
+function passwordExpiryPreview(ctx,canKeep) {
+    var mode=passwordExpiryMode("",canKeep?ctx.current:null,ctx.min,ctx.max),counts=accountExpiryCounts;
+    var h=['<div aria-live="polite"><p><strong>\u0421\u043c\u0435\u043d\u0430 \u043f\u0430\u0440\u043e\u043b\u044f \u043f\u043e \u0441\u0440\u043e\u043a\u0443 \u043f\u043e\u0441\u043b\u0435 \u043f\u0440\u0438\u043c\u0435\u043d\u0435\u043d\u0438\u044f</strong></p>'];
+    h.push('<p id="expiry-unlimited"'+(mode==="unlimited"?'':' style="display:none"')+'>\u041d\u0435\u0442. \u041f\u0440\u0438 \u0441\u0440\u043e\u043a\u0435 0 \u043f\u0430\u0440\u043e\u043b\u0438 \u043d\u0435 \u0438\u0441\u0442\u0435\u043a\u0430\u044e\u0442 \u043f\u043e \u043e\u0431\u0449\u0435\u0439 \u043f\u043e\u043b\u0438\u0442\u0438\u043a\u0435.</p>');
+    h.push('<p id="expiry-invalid"'+(mode==="invalid"?'':' style="display:none"')+'>\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0446\u0435\u043b\u043e\u0435 \u0447\u0438\u0441\u043b\u043e \u043e\u0442 '+ctx.min+' \u0434\u043e '+ctx.max+', \u0447\u0442\u043e\u0431\u044b \u0443\u0432\u0438\u0434\u0435\u0442\u044c \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442.</p>');
+    h.push('<div id="expiry-finite"'+(mode==="finite"?'':' style="display:none"')+'>');
+    if(counts.selfChange || counts.adminChange || counts.neverExpires || counts.unknown) {
+        h.push('<ul>');
+        if(counts.selfChange){h.push('<li>Windows \u043f\u043e\u0442\u0440\u0435\u0431\u0443\u0435\u0442 \u0441\u043c\u0435\u043d\u0443 \u043f\u0440\u0438 \u0432\u0445\u043e\u0434\u0435 \u043f\u043e\u0441\u043b\u0435 \u0438\u0441\u0442\u0435\u0447\u0435\u043d\u0438\u044f \u043f\u0430\u0440\u043e\u043b\u044f ('+counts.selfChange+').</li>');}
+        if(counts.adminChange){h.push('<li>\u041f\u0430\u0440\u043e\u043b\u044c \u0438\u0441\u0442\u0435\u0447\u0451\u0442, \u0434\u043b\u044f \u0441\u043c\u0435\u043d\u044b \u043f\u043e\u0442\u0440\u0435\u0431\u0443\u0435\u0442\u0441\u044f \u0430\u0434\u043c\u0438\u043d\u0438\u0441\u0442\u0440\u0430\u0442\u043e\u0440 ('+counts.adminChange+').</li>');}
+        if(counts.neverExpires){h.push('<li>\u041f\u0430\u0440\u043e\u043b\u044c \u0431\u0435\u0441\u0441\u0440\u043e\u0447\u043d\u044b\u0439 \u043f\u043e \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0435 \u0443\u0447\u0451\u0442\u043d\u043e\u0439 \u0437\u0430\u043f\u0438\u0441\u0438 ('+counts.neverExpires+').</li>');}
+        if(counts.unknown){h.push('<li>\u0422\u0440\u0435\u0431\u043e\u0432\u0430\u043d\u0438\u0435 \u0441\u043c\u0435\u043d\u044b \u043d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u043e\u043f\u0440\u0435\u0434\u0435\u043b\u0438\u0442\u044c ('+counts.unknown+').</li>');}
+        h.push('</ul>');
+    } else if(exceptionsChecked) {
+        h.push('<p>\u0412\u043a\u043b\u044e\u0447\u0451\u043d\u043d\u044b\u0445 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0445 \u0443\u0447\u0451\u0442\u043d\u044b\u0445 \u0437\u0430\u043f\u0438\u0441\u0435\u0439 \u043d\u0435\u0442.</p>');
+    }
+    if(!exceptionsChecked){h.push('<p>\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u044f \u043e\u0431 \u0443\u0447\u0451\u0442\u043d\u044b\u0445 \u0437\u0430\u043f\u0438\u0441\u044f\u0445 \u043d\u0435\u043f\u043e\u043b\u043d\u044b\u0435. \u0420\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442 \u0434\u043b\u044f \u0432\u0441\u0435\u0445 \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u0435\u0439 \u043d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043d.</p>');}
+    h.push('</div></div>');
+    return h.join('');
+}
 // The input card receives the actual dynamic recommendation and range from numberInput.
 function parameterCard(text,ctx) {
-    var h=['<div id="parameter-card">'],k,help,isFlag,canKeep,range;
+    var h=['<div id="parameter-card">'],k,help,isFlag,canKeep,range,expiryStep,valueRows=[],zeroHelp;
     if(ctx.kind==="confirm") {
         h.push('<div class="step">\u041f\u043e\u0441\u043b\u0435\u0434\u043d\u0438\u0439 \u0448\u0430\u0433</div><div id="question" class="question-title">'+html(text)+'</div>');
         h.push('<p id="parameter-help"><strong>\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043f\u043e\u043a\u0430 \u043d\u0435 \u043f\u0440\u0438\u043c\u0435\u043d\u0435\u043d\u044b.</strong> \u041f\u0440\u043e\u0432\u0435\u0440\u044c\u0442\u0435 \u043f\u043b\u0430\u043d \u043d\u0438\u0436\u0435, \u0437\u0430\u0442\u0435\u043c \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab\u041f\u0440\u0438\u043c\u0435\u043d\u0438\u0442\u044c \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438\u00bb.</p>');
@@ -926,17 +959,24 @@ function parameterCard(text,ctx) {
     } else {
         k=fields[ctx.index][0];help=fieldHelp[ctx.index];isFlag=k==="PasswordComplexity" || k==="ClearTextPassword";
         canKeep=canRetainValue(ctx.index,ctx.current,ctx.min,ctx.max,ctx.allowNull);
+        expiryStep=k==="MaximumPasswordAge";
         range=isFlag?'\u0412\u043a\u043b\u044e\u0447\u0438\u0442\u044c \u0438\u043b\u0438 \u0432\u044b\u043a\u043b\u044e\u0447\u0438\u0442\u044c':ctx.max<ctx.min?'\u0421\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0442\u0435\u043a\u0443\u0449\u0438\u0439 \u0442\u043e\u0447\u043d\u044b\u0439 \u0438\u043d\u0442\u0435\u0440\u0432\u0430\u043b; \u0446\u0435\u043b\u043e\u0435 \u043d\u043e\u0432\u043e\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435 \u043d\u0435 \u043f\u043e\u043c\u0435\u0449\u0430\u0435\u0442\u0441\u044f \u0432 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0435 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f':'\u043e\u0442 '+ctx.min+' \u0434\u043e '+ctx.max+' '+help[0];
         h.push('<div class="step">\u041f\u0430\u0440\u0430\u043c\u0435\u0442\u0440 '+(ctx.index+1)+' \u0438\u0437 '+fields.length+'</div><div id="question" class="question-title">'+html(text)+'</div>');
         h.push('<p id="parameter-help">'+html(help[1])+'</p>');
-        h.push('<table class="value-table"><tbody><tr><th>\u0421\u0435\u0439\u0447\u0430\u0441</th><td><span id="current-value">'+html(display(k,ctx.current,before?before.values:null))+'</span></td></tr>');
-        h.push('<tr class="recommendation"><th>\u0420\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0443\u0435\u0442\u0441\u044f</th><td><span id="recommended-value">'+html(ctx.rec===null?'\u041d\u0435\u0442 \u0446\u0435\u043b\u043e\u0433\u043e \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u044f \u0432 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0445 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f\u0445':display(k,ctx.rec,null))+'</span></td></tr>');
-        h.push('<tr><th>\u041c\u043e\u0436\u043d\u043e \u0432\u0432\u0435\u0441\u0442\u0438</th><td><span id="allowed-range">'+html(range)+'</span></td></tr></tbody></table>');
-        h.push('<p id="zero-help" class="hint">'+html(help[2])+'</p>');
+        valueRows.push('<table class="value-table"><tbody><tr><th>\u0421\u0435\u0439\u0447\u0430\u0441</th><td><span id="current-value">'+html(display(k,ctx.current,before?before.values:null))+'</span></td></tr>');
+        valueRows.push('<tr class="recommendation"><th>\u0420\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0443\u0435\u0442\u0441\u044f</th><td><span id="recommended-value">'+html(ctx.rec===null?'\u041d\u0435\u0442 \u0446\u0435\u043b\u043e\u0433\u043e \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u044f \u0432 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0445 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u044f\u0445':display(k,ctx.rec,null))+'</span></td></tr>');
+        valueRows.push('<tr><th>\u041c\u043e\u0436\u043d\u043e \u0432\u0432\u0435\u0441\u0442\u0438</th><td><span id="allowed-range">'+html(range)+'</span></td></tr></tbody></table>');
+        if(!expiryStep){h.push(valueRows.join(''));}
+        zeroHelp='<p id="zero-help" class="hint">'+html(help[2])+'</p>';
+        if(!expiryStep){h.push(zeroHelp);}
         if(before && before.values._intervals && before.values._intervals[k] && !before.values._intervals[k].wholeUnit){h.push('<p class="hint">\u0422\u0435\u043a\u0443\u0449\u0438\u0439 \u0438\u043d\u0442\u0435\u0440\u0432\u0430\u043b \u0441\u043e\u0434\u0435\u0440\u0436\u0438\u0442 \u0434\u0440\u043e\u0431\u043d\u0443\u044e \u0447\u0430\u0441\u0442\u044c. \u041f\u0443\u0441\u0442\u043e\u0435 \u043f\u043e\u043b\u0435 \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u0435\u0442 \u0435\u0433\u043e \u0442\u043e\u0447\u043d\u043e. \u0412\u0432\u0435\u0434\u0451\u043d\u043d\u043e\u0435 \u0447\u0438\u0441\u043b\u043e \u0437\u0430\u0434\u0430\u0451\u0442 \u043d\u043e\u0432\u043e\u0435 \u0446\u0435\u043b\u043e\u0435 \u043a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e '+(timer(k)?'\u043c\u0438\u043d\u0443\u0442':'\u0434\u043d\u0435\u0439')+'.</p>');}
         h.push('<label for="answer">'+(isFlag?'\u0412\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u0434\u0435\u0439\u0441\u0442\u0432\u0438\u0435':'\u041d\u043e\u0432\u043e\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435'+(help[0]?', '+help[0]:''))+'</label>');
         if(isFlag){h.push('<select id="answer"><option value="" selected="selected">\u041e\u0441\u0442\u0430\u0432\u0438\u0442\u044c \u043a\u0430\u043a \u0435\u0441\u0442\u044c</option><option value="1">\u0412\u043a\u043b\u044e\u0447\u0438\u0442\u044c</option><option value="0">\u0412\u044b\u043a\u043b\u044e\u0447\u0438\u0442\u044c</option></select>');}
-        else {h.push('<input id="answer" type="text" maxlength="6" autocomplete="off">');}
+        else {
+            var expiryInput=expiryStep?' oninput="updatePasswordExpiry(this)" onkeyup="updatePasswordExpiry(this)" onchange="updatePasswordExpiry(this)"':'';
+            h.push('<input id="answer" type="text" maxlength="6" autocomplete="off"'+expiryInput+'>');
+            if(expiryStep){h.push(passwordExpiryPreview(ctx,canKeep),valueRows.join(''),zeroHelp);}
+        }
         if(canKeep){h.push('<p class="hint">'+(isFlag?'\u00ab\u041e\u0441\u0442\u0430\u0432\u0438\u0442\u044c \u043a\u0430\u043a \u0435\u0441\u0442\u044c\u00bb \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u0435\u0442 \u0442\u0435\u043a\u0443\u0449\u0435\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435.':'\u0427\u0442\u043e\u0431\u044b \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0442\u0435\u043a\u0443\u0449\u0435\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435, \u043e\u0441\u0442\u0430\u0432\u044c\u0442\u0435 \u043f\u043e\u043b\u0435 \u043f\u0443\u0441\u0442\u044b\u043c.')+' \u0417\u0430\u0442\u0435\u043c \u043d\u0430\u0436\u043c\u0438\u0442\u0435 \u00ab\u0414\u0430\u043b\u0435\u0435\u00bb \u0438\u043b\u0438 Enter.</p>');}
         else {h.push('<p class="validation">\u0422\u0435\u043a\u0443\u0449\u0435\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435 \u043d\u0435\u043b\u044c\u0437\u044f \u043e\u0441\u0442\u0430\u0432\u0438\u0442\u044c \u0432 \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u043e\u043c \u0434\u0438\u0430\u043f\u0430\u0437\u043e\u043d\u0435. \u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u043d\u043e\u0432\u043e\u0435 \u0434\u043e\u043f\u0443\u0441\u0442\u0438\u043c\u043e\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435.</p>');}
         h.push('<p class="hint">\u0420\u0435\u043a\u043e\u043c\u0435\u043d\u0434\u0430\u0446\u0438\u044f \u2014 \u043f\u043e\u0434\u0441\u043a\u0430\u0437\u043a\u0430; \u043e\u043d\u0430 \u043d\u0435 \u043f\u043e\u0434\u0441\u0442\u0430\u0432\u043b\u044f\u0435\u0442\u0441\u044f \u0438 \u043d\u0435 \u043f\u0440\u0438\u043c\u0435\u043d\u044f\u0435\u0442\u0441\u044f \u0430\u0432\u0442\u043e\u043c\u0430\u0442\u0438\u0447\u0435\u0441\u043a\u0438.</p>');
@@ -953,7 +993,7 @@ function jsString(s) {
 }
 // Share the exact approved colors, typography, cards and table styles between the wizard and the HTML report.
 function pageStyles() {
-    return 'body{font-family:Tahoma,Arial,sans-serif;font-size:13px;line-height:1.45;background:#edf2f7;color:#1b3044;margin:16px}.page{max-width:1080px;margin:0 auto}.header,.section{background:#fff;border:1px solid #c9d5e1;padding:14px}.header{margin-bottom:14px}h1{font-size:23px;line-height:1.25;margin:0 0 6px}h2{font-size:16px;line-height:1.3;margin:0 0 10px}p{margin:8px 0 12px}.hint{font-size:12px;line-height:1.45;color:#52667a}.header .hint{margin:4px 0 12px}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #d1dce7;padding:7px 9px;text-align:left;vertical-align:top;word-wrap:break-word}th{background:#eaf0f6;color:#294661;font-weight:bold}.system-table{font-size:12px}.system-table th{width:15%}.system-table td{width:35%}.overview{float:left;width:56%}.entry{float:right;width:41%}.clear{clear:both;height:0;overflow:hidden}.workspace{margin-bottom:14px}.policy-table{table-layout:fixed}.active-row td{background:#e5f1fc;border-top-color:#6fa6d5;border-bottom-color:#6fa6d5;color:#103e69;font-weight:bold}.inactive-row td{color:#677888;background:#f5f7f9}.step{font-size:12px;color:#346a9c;font-weight:bold;margin:0 0 6px}.question-title{font-size:21px;line-height:1.25;font-weight:bold;margin-bottom:12px}.value-table{margin:12px 0}.value-table th{width:39%}.recommendation th,.recommendation td{background:#eaf5ee}.value-table td{font-weight:bold}#parameter-help{font-size:13px}#zero-help{margin:8px 0 14px}label{display:block;font-size:14px;font-weight:bold;margin:12px 0 6px}#answer{font-family:Tahoma,Arial,sans-serif;font-size:18px;width:94%;padding:6px;border:1px solid #6e8eaa;background:white;color:#132c43}select#answer{font-size:15px;width:100%;padding:5px}.actions{margin:14px 0 4px}button{font-family:Tahoma,Arial,sans-serif;font-size:14px;padding:8px 16px;margin:0 8px 4px 0;border:1px solid #8ba1b5;background:#f4f7fa;color:#1d354b;cursor:pointer}button.primary{background:#245e91;color:white;border-color:#1e507a}.validation{font-size:13px;color:#a22424;font-weight:bold;line-height:1.5}.notices{border:1px solid #decda4;background:#fff8e8;padding:12px 14px;margin-top:14px}.notices ul{margin:0;padding-left:20px}.notices li{margin:5px 0}.accounts{margin-top:14px}.compact .overview,.compact .entry,.confirm .overview,.confirm .entry{float:none;width:auto}.compact .entry,.confirm .entry{margin-top:14px}.confirm .question-title{font-size:20px}.confirm #answer{width:280px}.footnote{margin:12px 0 0;font-size:12px;color:#53677b}';
+    return 'body{font-family:Tahoma,Arial,sans-serif;font-size:13px;line-height:1.45;background:#edf2f7;color:#1b3044;margin:16px}.page{max-width:1080px;margin:0 auto}.header,.section{background:#fff;border:1px solid #c9d5e1;padding:14px}.header{margin-bottom:14px}h1{font-size:23px;line-height:1.25;margin:0 0 6px}h2{font-size:16px;line-height:1.3;margin:0 0 10px}p{margin:8px 0 12px}.hint{font-size:12px;line-height:1.45;color:#52667a}.header .hint{margin:4px 0 12px}table{border-collapse:collapse;width:100%;font-size:13px}th,td{border:1px solid #d1dce7;padding:7px 9px;text-align:left;vertical-align:top;word-wrap:break-word}th{background:#eaf0f6;color:#294661;font-weight:bold}.system-table{font-size:12px}.system-table th{width:15%}.system-table td{width:35%}.overview{float:left;width:56%}.entry{float:right;width:41%}.clear{clear:both;height:0;overflow:hidden}.workspace{margin-bottom:14px}.policy-table{table-layout:fixed}.active-row td{background:#e5f1fc;border-top-color:#6fa6d5;border-bottom-color:#6fa6d5;color:#103e69;font-weight:bold}.inactive-row td{color:#677888;background:#f5f7f9}.step{font-size:12px;color:#346a9c;font-weight:bold;margin:0 0 6px}.question-title{font-size:21px;line-height:1.25;font-weight:bold;margin-bottom:12px}.value-table{margin:12px 0}.value-table th{width:39%}.recommendation th,.recommendation td{background:#eaf5ee}.value-table td{font-weight:bold}#parameter-help{font-size:13px}#zero-help{margin:8px 0 14px}label{display:block;font-size:14px;font-weight:bold;margin:12px 0 6px}#answer{font-family:Tahoma,Arial,sans-serif;font-size:18px;width:94%;padding:6px;border:1px solid #6e8eaa;background:white;color:#132c43}select#answer{font-size:15px;width:100%;padding:5px}.actions{margin:14px 0 4px}button{font-family:Tahoma,Arial,sans-serif;font-size:14px;padding:8px 16px;margin:0 8px 4px 0;border:1px solid #8ba1b5;background:#f4f7fa;color:#1d354b;cursor:pointer}button.primary{background:#245e91;color:white;border-color:#1e507a}.validation{font-size:13px;color:#a22424;font-weight:bold;line-height:1.5}.notices{border:1px solid #decda4;background:#fff8e8;padding:12px 14px;margin-top:14px}.notices ul{margin:0;padding-left:20px}.notices li{margin:5px 0}.accounts{margin-top:14px}.compact .overview,.compact .entry,.confirm .overview,.confirm .entry{float:none;width:auto}.compact .entry,.confirm .entry{margin-top:14px}.compact .expiry-entry{margin:0 0 14px}.confirm .question-title{font-size:20px}.confirm #answer{width:280px}.footnote{margin:12px 0 0;font-size:12px;color:#53677b}';
 }
 function ask(text,ctx) {
     // A real local HTA file is used; no inline mshta command or console input.
@@ -963,6 +1003,7 @@ function ask(text,ctx) {
     if(!fs.FileExists(mshta)){throw new Error("\u041d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u0435\u043d mshta.exe \u0434\u043b\u044f Unicode-\u043e\u043a\u043d\u0430 \u0432\u0432\u043e\u0434\u0430. \u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0435\u043a \u043e\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u043e.");}
     if(fs.FileExists(hta)||fs.FileExists(ready)||fs.FileExists(response)||fs.FileExists(response+".tmp")){throw new Error("\u0424\u0430\u0439\u043b\u044b \u043e\u043a\u043d\u0430 \u0432\u0432\u043e\u0434\u0430 \u0443\u0436\u0435 \u0441\u0443\u0449\u0435\u0441\u0442\u0432\u0443\u044e\u0442. \u041f\u043e\u0432\u0442\u043e\u0440\u0438\u0442\u0435 \u0437\u0430\u043f\u0443\u0441\u043a BAT.");}
     var h=[],code=[],confirm=ctx.kind==="confirm";
+    var expiryStep=!confirm && fields[ctx.index][0]==="MaximumPasswordAge";
     h.push('<!DOCTYPE html><html lang="ru"><head><meta http-equiv="Content-Type" content="text/html; charset=utf-16"><title>\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u043f\u0430\u0440\u043e\u043b\u044c\u043d\u043e\u0439 \u043f\u043e\u043b\u0438\u0442\u0438\u043a\u0438</title>');
     h.push('<hta:application id="PolicyPrompt" applicationname="PasswordPolicyUnicode" border="dialog" caption="yes" maximizebutton="no" minimizebutton="yes" scroll="yes" showintaskbar="yes" singleinstance="no" sysmenu="yes">');
     // Basic tables, floats and plain form controls keep the layout compatible with the legacy HTA engine.
@@ -972,6 +1013,24 @@ function ask(text,ctx) {
     code.push('var readyPath='+jsString(ready)+';');
     code.push('var responsePath='+jsString(response)+';');
     code.push('var layoutSuffix='+jsString(confirm?' confirm':'')+';');
+    if(expiryStep) {
+        var retainedAge=canRetainValue(ctx.index,ctx.current,ctx.min,ctx.max,ctx.allowNull)?ctx.current:null;
+        code.push(trim.toString(),parseIntegerInput.toString(),passwordExpiryMode.toString());
+        code.push('function updatePasswordExpiry(input){',
+            '    var mode=passwordExpiryMode(input.value,'+retainedAge+','+ctx.min+','+ctx.max+');',
+            '    var modes=["unlimited","invalid","finite"];',
+            '    for(var i=0;i<modes.length;i++){',
+            '        var item=document.getElementById("expiry-"+modes[i]);',
+            '        if(item){item.style.display=modes[i]===mode?"":"none";}',
+            '    }',
+            '}',
+            'function initPasswordExpiry(){',
+            '    var input=document.getElementById("answer");',
+            '    if(input.attachEvent){input.attachEvent("onpropertychange",function(){',
+            '        if(window.event.propertyName==="value"){updatePasswordExpiry(input);}',
+            '    });}',
+            '}');
+    }
     code.push('function uiError(e){document.getElementById("error").innerText="\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u043e\u0442\u0432\u0435\u0442: "+(e.description||e.message||String(e));}');
     // The window creates a READY marker after initialization; this distinguishes a blocked launch from cancellation.
     // Narrow screens stack the sections; the current-policy table opens at the top instead of at the last log line.
@@ -983,16 +1042,20 @@ function ask(text,ctx) {
     code.push('function submitResponse(cancel){if(cancel){return saveResponse("CANCEL\\r\\n");}if(confirmMode){return false;}return saveResponse("OK\\r\\n"+String(document.getElementById("answer").value));}');
     code.push('function submitConfirmation(){if(!confirmMode){return false;}return saveResponse("OK\\r\\nAPPLY");}');
     code.push('document.onkeydown=function(){var e=window.event,target;if(!e){return;}if(e.keyCode===13){e.returnValue=false;if(confirmMode){target=e.srcElement||document.activeElement;if(target && target.id==="confirm-apply"){return submitConfirmation();}if(target && target.id==="confirm-cancel"){return submitResponse(true);}document.getElementById("validation-message").style.display="block";document.getElementById("validation-message").innerText="\u0414\u043b\u044f \u043f\u0440\u0438\u043c\u0435\u043d\u0435\u043d\u0438\u044f \u0432\u044b\u0431\u0435\u0440\u0438\u0442\u0435 \u043a\u043d\u043e\u043f\u043a\u0443 \u00ab\u041f\u0440\u0438\u043c\u0435\u043d\u0438\u0442\u044c \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0435 \u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438\u00bb.";return false;}return submitResponse(false);}if(e.keyCode===27){e.returnValue=false;return submitResponse(true);}};');
-    h.push('<script language="JScript" type="text/javascript">\r\n'+code.join('\r\n')+'\r\n</script></head><body onload="initPrompt()"><div class="page">');
-    h.push('<div class="header"><h1>\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u043f\u0430\u0440\u043e\u043b\u044c\u043d\u043e\u0439 \u043f\u043e\u043b\u0438\u0442\u0438\u043a\u0438</h1><p class="hint">\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0445 \u0443\u0447\u0451\u0442\u043d\u044b\u0445 \u0437\u0430\u043f\u0438\u0441\u0435\u0439. \u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u044f \u043f\u0440\u0438\u043c\u0435\u043d\u044f\u044e\u0442\u0441\u044f \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u043e\u0441\u043b\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438 \u043f\u043b\u0430\u043d\u0430 \u0438 \u0432\u0430\u0448\u0435\u0433\u043e \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u044f.</p>'+systemTable()+'</div>');
+    h.push('<script language="JScript" type="text/javascript">\r\n'+code.join('\r\n')+'\r\n</script></head><body onload="initPrompt()'+(expiryStep?';initPasswordExpiry()':'')+'"><div class="page">');
+    h.push('<div class="header"><h1>\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430 \u043f\u0430\u0440\u043e\u043b\u044c\u043d\u043e\u0439 \u043f\u043e\u043b\u0438\u0442\u0438\u043a\u0438</h1><p class="hint">\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0438 \u043b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0445 \u0443\u0447\u0451\u0442\u043d\u044b\u0445 \u0437\u0430\u043f\u0438\u0441\u0435\u0439. \u0418\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u044f \u043f\u0440\u0438\u043c\u0435\u043d\u044f\u044e\u0442\u0441\u044f \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u043e\u0441\u043b\u0435 \u043f\u0440\u043e\u0432\u0435\u0440\u043a\u0438 \u043f\u043b\u0430\u043d\u0430 \u0438 \u0432\u0430\u0448\u0435\u0433\u043e \u043f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043d\u0438\u044f.</p>'+(expiryStep?'':systemTable())+'</div>');
     // Keep the final actions above the long plan so they are visible on a small XP screen.
     if(confirm){h.push('<div id="confirmation-actions" class="section" style="margin-bottom:14px">'+parameterCard(text,ctx)+'</div>');}
-    h.push('<div id="workspace" class="workspace'+(confirm?' confirm':'')+'"><div class="overview"><div class="section">');
+    h.push('<div id="workspace" class="workspace'+(confirm?' confirm':'')+'">');
+    // Put the expiry control first when the columns stack on a small display.
+    if(expiryStep){h.push('<div class="entry expiry-entry"><div class="section">'+parameterCard(text,ctx)+'</div></div>');}
+    h.push('<div class="overview"><div class="section">');
+    if(expiryStep){h.push(systemTable());}
     h.push('<h2>'+(confirm?'\u041f\u043b\u0430\u043d \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u0439':'\u0422\u0435\u043a\u0443\u0449\u0430\u044f \u043f\u043e\u043b\u0438\u0442\u0438\u043a\u0430')+'</h2><p class="hint">'+(confirm?'\u041f\u043e\u043a\u0430 \u043d\u0438\u0447\u0435\u0433\u043e \u043d\u0435 \u043f\u0440\u0438\u043c\u0435\u043d\u0435\u043d\u043e. \u0417\u0434\u0435\u0441\u044c \u043f\u043e\u043a\u0430\u0437\u0430\u043d\u044b \u0442\u043e\u043b\u044c\u043a\u043e \u0432\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u044f.':'\u0417\u043d\u0430\u0447\u0435\u043d\u0438\u044f, \u043f\u0440\u043e\u0447\u0438\u0442\u0430\u043d\u043d\u044b\u0435 \u043f\u0440\u0438 \u0437\u0430\u043f\u0443\u0441\u043a\u0435. \u0412\u044b\u0434\u0435\u043b\u0435\u043d\u0430 \u0441\u0442\u0440\u043e\u043a\u0430 \u043f\u0430\u0440\u0430\u043c\u0435\u0442\u0440\u0430, \u043a\u043e\u0442\u043e\u0440\u044b\u0439 \u0432\u044b \u0441\u0435\u0439\u0447\u0430\u0441 \u043d\u0430\u0441\u0442\u0440\u0430\u0438\u0432\u0430\u0435\u0442\u0435.')+'</p>');
     h.push('<div id="context">'+(confirm?confirmationTable():currentPolicyTable(ctx.index))+'</div>');
     h.push('<p class="footnote">'+(confirm?'\u041e\u0441\u0442\u0430\u043b\u044c\u043d\u044b\u0435 \u043f\u0430\u0440\u0430\u043c\u0435\u0442\u0440\u044b \u0441\u043e\u0445\u0440\u0430\u043d\u044f\u044e\u0442\u0441\u044f.':'\u0421\u043d\u0438\u043c\u043e\u043a: '+html(before?before.time:'\u041d\u0435 \u043f\u043e\u043b\u0443\u0447\u0435\u043d\u043e')+'. \u0412\u044b\u0431\u0440\u0430\u043d\u043d\u044b\u0435 \u0438\u0437\u043c\u0435\u043d\u0435\u043d\u0438\u044f \u0431\u0443\u0434\u0443\u0442 \u043f\u043e\u043a\u0430\u0437\u0430\u043d\u044b \u043e\u0442\u0434\u0435\u043b\u044c\u043d\u043e \u043f\u0435\u0440\u0435\u0434 \u043f\u0440\u0438\u043c\u0435\u043d\u0435\u043d\u0438\u0435\u043c.')+'</p></div></div>');
     if(confirm){h.push(promptNotes());}
-    if(!confirm){h.push('<div class="entry"><div class="section">'+parameterCard(text,ctx)+'</div></div>');}
+    if(!confirm && !expiryStep){h.push('<div class="entry"><div class="section">'+parameterCard(text,ctx)+'</div></div>');}
     h.push('<div class="clear"></div></div>');
     if(!confirm){h.push(promptNotes());}
     h.push('<div class="section accounts">'+accountsTable()+'</div></div></body></html>');
@@ -1014,9 +1077,9 @@ function numberInput(index,current,rec,min,max,allowNull) {
     while(true) {
         s=ask(fields[index][1],{kind:"parameter",index:index,current:current,rec:rec,min:min,max:max,allowNull:allowNull,validation:validation});
         if(/^(q|\u0439)$/i.test(s)){throw {cancel:true,message:"\u041e\u0442\u043c\u0435\u043d\u0430 \u043f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u0435\u043c."};}
-        if(s===""){if(canRetainValue(index,current,min,max,allowNull)){return recordIntervalChoice(index,current,true);}n=NaN;}
-        else {n=/^[0-9]{1,6}$/.test(s)?Number(s):NaN;}
-        if(n!==null && isFinite(n) && n>=min && n<=max && Math.floor(n)===n){return recordIntervalChoice(index,n,false);}
+        if(s==="" && canRetainValue(index,current,min,max,allowNull)){return recordIntervalChoice(index,current,true);}
+        n=parseIntegerInput(s,min,max);
+        if(!isNaN(n)){return recordIntervalChoice(index,n,false);}
         validation="\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0446\u0435\u043b\u043e\u0435 \u0447\u0438\u0441\u043b\u043e \u043e\u0442 "+min+" \u0434\u043e "+max+". \u0422\u0435\u043a\u0443\u0449\u0435\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435 \u043c\u043e\u0436\u043d\u043e \u043e\u0441\u0442\u0430\u0432\u0438\u0442\u044c \u0442\u043e\u043b\u044c\u043a\u043e \u0442\u043e\u0433\u0434\u0430, \u043a\u043e\u0433\u0434\u0430 \u043e\u043d\u043e \u0434\u043e\u043f\u0443\u0441\u0442\u0438\u043c\u043e.";
         out("\u0412\u0432\u0435\u0434\u0438\u0442\u0435 \u0446\u0435\u043b\u043e\u0435 \u0447\u0438\u0441\u043b\u043e "+min+".."+max+". \u041d\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043d\u043e\u0435 \u0438\u043b\u0438 \u043d\u0435\u0441\u043e\u0432\u043c\u0435\u0441\u0442\u0438\u043c\u043e\u0435 \u0437\u043d\u0430\u0447\u0435\u043d\u0438\u0435 \u043e\u0441\u0442\u0430\u0432\u0438\u0442\u044c \u043d\u0435\u043b\u044c\u0437\u044f.");
     }
@@ -1058,12 +1121,18 @@ function detectOS() {
 // This is report information only; the script does not change account flags or passwords.
 function readExceptions() {
     try {
-        var e=new Enumerator(wmi.ExecQuery("SELECT Name,PasswordExpires,PasswordChangeable FROM Win32_UserAccount WHERE LocalAccount=True AND Disabled=False")),x;
+        var e=new Enumerator(wmi.ExecQuery("SELECT Name,PasswordExpires,PasswordChangeable FROM Win32_UserAccount WHERE LocalAccount=True AND Disabled=False")),x,expires,changeable;
         for(;!e.atEnd();e.moveNext()) {
             x=e.item();
-            if(x.PasswordExpires===false || x.PasswordChangeable===false) {
-                exceptions.push({name:String(x.Name),expires:String(x.PasswordExpires),changeable:String(x.PasswordChangeable)});
-                out("\u0423\u0417 "+x.Name+": PasswordExpires="+x.PasswordExpires+", PasswordChangeable="+x.PasswordChangeable);
+            expires=String(x.PasswordExpires);
+            changeable=String(x.PasswordChangeable);
+            if(expires==="false"){accountExpiryCounts.neverExpires++;}
+            else if(expires==="true" && changeable==="false"){accountExpiryCounts.adminChange++;}
+            else if(expires==="true" && changeable==="true"){accountExpiryCounts.selfChange++;}
+            else {accountExpiryCounts.unknown++;}
+            if(expires==="false" || changeable==="false") {
+                exceptions.push({name:String(x.Name),expires:expires,changeable:changeable});
+                out("\u0423\u0417 "+x.Name+": PasswordExpires="+expires+", PasswordChangeable="+changeable);
             }
         }
         exceptionsChecked=true;
